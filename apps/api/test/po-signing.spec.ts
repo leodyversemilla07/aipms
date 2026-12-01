@@ -54,6 +54,7 @@ async function seedIssuedPo(
       vendorId: vendor.id,
       status: 'issued',
       totalMinor: 2500,
+      committedMinor: 2500,
       issuedBy,
       issuedAt: new Date('2026-01-15T08:00:00Z'),
       terms: { paymentDays: 30 },

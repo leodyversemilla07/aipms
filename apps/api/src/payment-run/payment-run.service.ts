@@ -437,13 +437,36 @@ export class PaymentRunService {
 
   /**
    * Move a paid invoice from committed budget to actual spend exactly once.
-   * The caller already won the payment-line planned → terminal transition;
-   * this method locks the invoice and its budget path before updating totals.
+   * The caller already won the payment-line planned → terminal transition.
+   *
+   * Lock order is the documented PO → invoice → budget (shared with the
+   * invoice correction guard): probe the invoice unlocked for its PO, lock
+   * that PO, then the invoice, then re-read both. If a correction moved the
+   * invoice to another PO while we waited, the re-read sees it and the
+   * transaction fails instead of settling against the wrong commitment.
+   *
+   * Settlement is per-PO: it records the full amount as settled on the order
+   * and releases at most the order's own unspent commitment from the budget.
+   * An over-settlement can exceed that commitment — it is recorded, not
+   * floored away, and shows up in budget.reconciliation.
    */
   private async settlePaidInvoice(
     invoiceId: string,
     tx: Prisma.TransactionClient,
   ) {
+    const probe = await tx.invoice.findUnique({
+      where: { id: invoiceId },
+      select: { id: true, poId: true },
+    })
+    if (!probe) throw new NotFoundException(`Invoice ${invoiceId} not found`)
+    if (probe.poId) {
+      await tx.$queryRaw(
+        lockSelection(
+          Prisma.sql`
+        SELECT id FROM "purchaseOrder" WHERE id = ${probe.poId}`,
+        ),
+      )
+    }
     await tx.$queryRaw(
       lockSelection(
         Prisma.sql`
@@ -453,6 +476,11 @@ export class PaymentRunService {
     const invoice = await tx.invoice.findUnique({ where: { id: invoiceId } })
     if (!invoice) throw new NotFoundException(`Invoice ${invoiceId} not found`)
     if (invoice.status === 'paid') return
+    if (invoice.poId !== probe.poId) {
+      throw new ConflictException(
+        'Invoice changed purchase order during settlement — reload before deciding',
+      )
+    }
 
     await tx.invoice.update({
       where: { id: invoice.id },
@@ -462,7 +490,11 @@ export class PaymentRunService {
     if (!invoice.poId) return
     const po = await tx.purchaseOrder.findUnique({
       where: { id: invoice.poId },
-      select: { requisitionId: true },
+      select: {
+        requisitionId: true,
+        committedMinor: true,
+        settledMinor: true,
+      },
     })
     if (!po?.requisitionId) return
     const req = await tx.requisition.findUnique({
@@ -479,13 +511,22 @@ export class PaymentRunService {
     )
     const budget = await tx.budget.findUnique({ where: { id: req.budgetId } })
     if (!budget) return
+
+    // Release only this PO's own unspent commitment. The remainder of the
+    // amount, if any, stays in the budget as the recorded over-settlement
+    // that budget.reconciliation surfaces — it can never eat a sibling PO's
+    // commitment.
+    const remaining = Math.max(0, po.committedMinor - po.settledMinor)
+    const release = Math.min(invoice.amountMinor, remaining)
+
+    await tx.purchaseOrder.update({
+      where: { id: invoice.poId },
+      data: { settledMinor: { increment: invoice.amountMinor } },
+    })
     await tx.budget.update({
       where: { id: budget.id },
       data: {
-        committedMinor: Math.max(
-          0,
-          budget.committedMinor - invoice.amountMinor,
-        ),
+        committedMinor: budget.committedMinor - release,
         spentMinor: { increment: invoice.amountMinor },
       },
     })

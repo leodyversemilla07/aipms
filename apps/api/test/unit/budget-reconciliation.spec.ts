@@ -5,9 +5,11 @@ import { describe, expect, it, vi } from 'vitest'
 import { BudgetService } from '../../src/budget/budget.service'
 
 /**
- * The reconciliation report derives what the budget totals should be from
- * the POs and paid invoices that back them. These fixtures pin the derivation
- * without a database; the integration spec checks it against real records.
+ * The reconciliation report compares three layers without a database: the
+ * stored budget counters against each PO's ledger columns, those columns
+ * against the order totals and paid invoices behind them, and the per-PO
+ * rule that settlement never exceeds the frozen commitment. These fixtures
+ * pin the derivation; the integration spec checks it against real records.
  */
 describe('budget commitment reconciliation', () => {
   const budget = {
@@ -33,6 +35,8 @@ describe('budget commitment reconciliation', () => {
         status: string
         currencyCode: string
         totalMinor: number
+        committedMinor: number
+        settledMinor: number
       }>
       paid?: Array<{
         poId: string | null
@@ -81,6 +85,8 @@ describe('budget commitment reconciliation', () => {
           status: 'issued',
           currencyCode: 'PHP',
           totalMinor: 160_000,
+          committedMinor: 160_000,
+          settledMinor: 100_000,
         },
       ],
       paid: [
@@ -108,6 +114,8 @@ describe('budget commitment reconciliation', () => {
         committedMinor: 160_000,
         settledMinor: 100_000,
         remainingMinor: 60_000,
+        sourceSettledMinor: 100_000,
+        overSettledMinor: 0,
         live: true,
       },
     ])
@@ -123,6 +131,8 @@ describe('budget commitment reconciliation', () => {
           status: 'cancelled',
           currencyCode: 'PHP',
           totalMinor: 160_000,
+          committedMinor: 160_000,
+          settledMinor: 0,
         },
         {
           id: 'po-2',
@@ -130,6 +140,8 @@ describe('budget commitment reconciliation', () => {
           status: 'confirmed',
           currencyCode: 'PHP',
           totalMinor: 40_000,
+          committedMinor: 40_000,
+          settledMinor: 10_000,
         },
       ],
       paid: [{ poId: 'po-2', amountMinor: 10_000, currencyCode: 'PHP' }],
@@ -153,6 +165,8 @@ describe('budget commitment reconciliation', () => {
           status: 'issued',
           currencyCode: 'PHP',
           totalMinor: 160_000,
+          committedMinor: 160_000,
+          settledMinor: 0,
         },
       ],
     })
@@ -177,6 +191,8 @@ describe('budget commitment reconciliation', () => {
           status: 'issued',
           currencyCode: 'usd',
           totalMinor: 160_000,
+          committedMinor: 160_000,
+          settledMinor: 100_000,
         },
       ],
       paid: [{ poId: 'po-1', amountMinor: 100_000, currencyCode: 'bad' }],
@@ -188,6 +204,67 @@ describe('budget commitment reconciliation', () => {
       'PO-1 uses usd',
       'PO-1 has an invoice in bad',
     ])
+    expect(report.ok).toBe(false)
+  })
+
+  it('flags ledger columns that disagree with the source records', async () => {
+    const f = fixture({
+      requisitions: [{ id: 'req-1' }],
+      orders: [
+        {
+          id: 'po-1',
+          poNumber: 'PO-1',
+          status: 'issued',
+          currencyCode: 'PHP',
+          totalMinor: 160_000,
+          // Legacy drift: committed below the order total, settled above
+          // what the paid invoices actually say.
+          committedMinor: 150_000,
+          settledMinor: 70_000,
+        },
+      ],
+      paid: [{ poId: 'po-1', amountMinor: 60_000, currencyCode: 'PHP' }],
+    })
+
+    const report = await f.service.reconciliation('budget-1', f.client)
+
+    expect(report.issues).toEqual([
+      'PO-1 committed 150000 but its order total is 160000',
+      'PO-1 settled 70000 but its paid invoices total 60000',
+    ])
+    expect(report.ok).toBe(false)
+  })
+
+  it('flags settlement that exceeds the frozen commitment', async () => {
+    const f = fixture({
+      requisitions: [{ id: 'req-1' }],
+      orders: [
+        {
+          id: 'po-1',
+          poNumber: 'PO-1',
+          status: 'issued',
+          currencyCode: 'PHP',
+          totalMinor: 100_000,
+          committedMinor: 100_000,
+          settledMinor: 120_000,
+        },
+      ],
+      paid: [{ poId: 'po-1', amountMinor: 120_000, currencyCode: 'PHP' }],
+      // The budget released only the PO's own 100_000, so the stored
+      // counters still balance — only the per-PO layer catches this.
+      budget: { ...budget, committedMinor: 0, spentMinor: 120_000 },
+    })
+
+    const report = await f.service.reconciliation('budget-1', f.client)
+
+    expect(report.issues).toEqual([
+      'PO-1 settled exceeds its commitment by 20000',
+    ])
+    expect(report.rows[0]).toMatchObject({
+      remainingMinor: -20_000,
+      overSettledMinor: 20_000,
+    })
+    expect(report.committedDriftMinor).toBe(20_000)
     expect(report.ok).toBe(false)
   })
 

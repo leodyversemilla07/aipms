@@ -64,6 +64,7 @@ describe('Messaging template boundary over HTTP', () => {
         vendorId,
         status: 'confirmed',
         totalMinor: 1000,
+        committedMinor: 1000,
         issuedBy: 'fixture',
       },
     })

@@ -36,6 +36,8 @@ function fixture() {
       requisitionId: 'req-1' as string | null,
       status: 'confirmed',
       totalMinor: 100_000,
+      committedMinor: 100_000,
+      settledMinor: 0,
       currencyCode: 'PHP',
       vendorId: 'vendor-1',
     },
@@ -282,11 +284,25 @@ describe('PO cancellation preserves payment and budget invariants', () => {
 
   it('refuses a negative commitment rather than increasing the shared balance', async () => {
     const { state, client, decide } = fixture()
-    state.po.totalMinor = -100_000
+    state.po.committedMinor = -100_000
     await expect(decide()).rejects.toThrow(
       /supported signed 32-bit integer range/,
     )
     expect(client.budget.update).not.toHaveBeenCalled()
+  })
+
+  it('releases only the unspent remainder when settlement already moved part of the commitment', async () => {
+    const { state, client, decide } = fixture()
+    // Legacy shape: settled without a paid invoice (the paid-invoice guard
+    // above blocks the real path). The release must still be committed −
+    // settled, not the full total.
+    state.po.settledMinor = 40_000
+    expect((await decide()).outcome).toBe('PO_CANCELLED')
+    expect(client.budget.update).toHaveBeenCalledWith({
+      where: { id: 'budget-1' },
+      data: { committedMinor: { decrement: 60_000 } },
+    })
+    expect(state.budget.committedMinor).toBe(100_000)
   })
 
   it('refuses implicit FX during commitment release', async () => {

@@ -63,6 +63,7 @@ async function makePo(
       vendorId,
       status: opts.status ?? 'issued',
       totalMinor: opts.totalMinor ?? 100_000,
+      committedMinor: opts.totalMinor ?? 100_000,
       issuedBy: actorId,
       lines: opts.withLines
         ? {

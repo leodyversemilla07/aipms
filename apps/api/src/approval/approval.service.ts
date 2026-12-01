@@ -214,10 +214,15 @@ export class ApprovalService {
           include: { lines: true },
         })
         await this.invoice.reevaluateMatchedForPo(po.id, tx)
+        // Release exactly what this PO still holds unspent: its frozen
+        // commitment minus what settlement already moved to actual spend.
+        // A paid invoice blocks cancellation above, so settled is normally
+        // zero here. A negative result (corrupt or over-settled row) is not
+        // clamped away — assertDatabaseInt fails the transaction closed.
         await this.releaseCommittedBudget(
           tx,
           po.requisitionId,
-          po.totalMinor,
+          po.committedMinor - po.settledMinor,
           po.currencyCode,
         )
         await this.events.emit(
@@ -334,7 +339,11 @@ export class ApprovalService {
     return db.$transaction(run)
   }
 
-  /** Only unpaid, unclaimed POs reach here: release their full unspent commit. */
+  /**
+   * Releases the PO's own unspent commitment (committed − settled) from the
+   * budget. The caller computes the amount from the per-PO ledger columns;
+   * this locks the budget and decrements it exactly, never below zero.
+   */
   private async releaseCommittedBudget(
     tx: Prisma.TransactionClient,
     requisitionId: string | null,

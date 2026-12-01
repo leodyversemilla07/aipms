@@ -58,9 +58,18 @@ Local verification follow-up:
   the POs linked through requisitions and their paid invoices, and returns the
   signed drift against the stored counters plus a per-PO breakdown. The
   finance desk renders it from Master data → Budgets → Reconcile. This does
-  not repair drift, add a per-PO ledger, or implement partial-payment
-  accounting; it makes the existing accounting gap visible so a correction
-  can be decided deliberately. See `docs/financial-corrections.md`.
+  not repair drift or implement partial-payment accounting; it makes the
+  existing accounting gap visible so a correction can be decided
+  deliberately. See `docs/financial-corrections.md`.
+
+**Follow-up (per-PO settlement ledger):** the accounting gap noted below is
+now closed on the write path. Each PO stores a frozen `committedMinor` and an
+accumulating `settledMinor`; settlement releases at most the PO's own
+remaining commitment, cancellation releases `committed − settled` (failing
+closed on a negative), and `budget.reconciliation` compares budget counters
+against the PO columns and the paid invoices in three layers, flagging
+over-settlement. The migration backfills PO columns without touching budget
+counters, so historical drift stays visible for deliberate operator repair.
 
 These changes do not weaken the PostgreSQL contract: the row locks, the
 advisory locks, the cross-replica lease and the append-only trigger are
@@ -301,7 +310,7 @@ Receipt cancellation already has a dependent-invoice/payment-claim check; PO can
 
 ### 4. High — cancelling a paid PO can release unrelated budget commitments
 
-**Follow-up status:** the paid-order over-release path is blocked, and unpaid cancellation uses an exact decrement with fail-closed budget-link, currency, and balance checks. The per-PO commitment/settlement ledger and broader settlement-variance accounting are not implemented by this fix.
+**Follow-up status:** the paid-order over-release path is blocked, and unpaid cancellation uses an exact decrement with fail-closed budget-link, currency, and balance checks. The per-PO commitment/settlement ledger is now implemented (see the follow-up note near the top of this document and `docs/financial-corrections.md`): each PO freezes `committedMinor` at issue, accumulates `settledMinor` on settlement, cancellation releases only `committed − settled` (failing closed on a negative instead of flooring at zero), and settlement caps its budget release at the PO's own remaining commitment so a sibling PO's commitment survives a tolerance over-bill. Broader partial-payment/refund accounting remains out of scope.
 
 References: `apps/api/src/payment-run/payment-run.service.ts:431–474`; `apps/api/src/approval/approval.service.ts:160`, `:268–289`.
 

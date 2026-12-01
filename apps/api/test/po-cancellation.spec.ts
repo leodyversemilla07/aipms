@@ -110,6 +110,7 @@ async function fixture(withReceipt = false) {
         vendorId: vendorId as string,
         status: 'confirmed',
         totalMinor: amount,
+        committedMinor: amount,
         issuedBy: maker,
         lines: {
           create: {

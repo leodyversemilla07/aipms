@@ -418,6 +418,12 @@ model PurchaseOrder {
   status        PoStatus @default(draft)
   currencyCode  String   @default("PHP")
   totalMinor    Int
+  // §9 settlement ledger: the commitment frozen at issue (= totalMinor) and
+  // the amount settled against it so far. Budget counters are maintained
+  // incrementally; these columns make the per-PO arithmetic authoritative
+  // and let cancellation release exactly what is still unspent.
+  committedMinor Int    @default(0)
+  settledMinor   Int    @default(0)
   terms         Json?
   issuedBy      String
   issuedAt      DateTime?

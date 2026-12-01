@@ -15,7 +15,7 @@ export interface CreateBudget {
   limitMinor: number
 }
 
-/** One PO's contribution to a budget, derived from the domain records. */
+/** One PO's contribution to a budget, from the per-PO ledger columns. */
 export interface CommitmentRow {
   purchaseOrderId: string
   poNumber: string
@@ -24,18 +24,29 @@ export interface CommitmentRow {
   committedMinor: number
   settledMinor: number
   remainingMinor: number
+  /** What the paid invoices say this PO settled — the source-record layer. */
+  sourceSettledMinor: number
+  /** Settled beyond the frozen commitment (>0 means over-settled). */
+  overSettledMinor: number
   /** Only issued/confirmed orders carry a commitment. */
   live: boolean
 }
 
 /**
- * What the budget totals should be, from the POs and paid invoices that back
- * them, against what the budget row actually stores.
+ * What the budget totals should be, from the per-PO ledger columns, against
+ * what the budget row actually stores — plus what the source records say
+ * those columns should hold.
  *
- * The stored totals are maintained incrementally by PO issue, payment
- * settlement and PO cancellation. This report derives the same numbers from
- * the source facts, so drift from an interrupted or inconsistent write is
- * visible instead of silently constraining future commitments.
+ * Three layers, each compared to the next:
+ *   1. stored budget counters ↔ PO ledger columns (drift in the
+ *      incrementally maintained counters),
+ *   2. PO ledger columns ↔ source records (committed vs the order total,
+ *      settled vs its paid invoices),
+ *   3. per-PO invariant: settled may never exceed the frozen commitment.
+ *
+ * Everything is read-only: drift from an interrupted or inconsistent write
+ * is visible instead of silently constraining future commitments, and repair
+ * stays a deliberate operator decision.
  */
 export interface BudgetReconciliation {
   budgetId: string
@@ -113,10 +124,10 @@ export class BudgetService {
   }
 
   /**
-   * Derives the commitment totals from the POs linked to this budget through
-   * their requisitions, and the paid invoices linked to those POs. Read-only:
-   * it never repairs the stored totals, so an operator sees the drift before
-   * deciding how to account for it.
+   * Compares the stored budget counters against the per-PO ledger columns,
+   * and those columns against the source records (order totals and paid
+   * invoices). Read-only: it never repairs the stored totals, so an operator
+   * sees the drift before deciding how to account for it.
    */
   async reconciliation(
     id: string,
@@ -141,6 +152,8 @@ export class BudgetService {
               status: true,
               currencyCode: true,
               totalMinor: true,
+              committedMinor: true,
+              settledMinor: true,
             },
             orderBy: { poNumber: 'asc' },
           })
@@ -172,7 +185,7 @@ export class BudgetService {
       value.trim().toUpperCase() === budget.currencyCode.trim().toUpperCase()
     const issues: string[] = []
     const rows: CommitmentRow[] = orders.map((order) => {
-      const settledMinor = settledByPo.get(order.id) ?? 0
+      const sourceSettledMinor = settledByPo.get(order.id) ?? 0
       const live = order.status === 'issued' || order.status === 'confirmed'
       if (!sameCurrency(order.currencyCode)) {
         issues.push(`${order.poNumber} uses ${order.currencyCode}`)
@@ -184,14 +197,37 @@ export class BudgetService {
           )
         }
       }
+      // Layer 2: the ledger columns must agree with the source records.
+      if (order.committedMinor !== order.totalMinor) {
+        issues.push(
+          `${order.poNumber} committed ${order.committedMinor} but its order total is ${order.totalMinor}`,
+        )
+      }
+      if (order.settledMinor !== sourceSettledMinor) {
+        issues.push(
+          `${order.poNumber} settled ${order.settledMinor} but its paid invoices total ${sourceSettledMinor}`,
+        )
+      }
+      // Layer 3: settlement can never exceed the frozen commitment.
+      const overSettledMinor = Math.max(
+        0,
+        order.settledMinor - order.committedMinor,
+      )
+      if (overSettledMinor > 0) {
+        issues.push(
+          `${order.poNumber} settled exceeds its commitment by ${overSettledMinor}`,
+        )
+      }
       return {
         purchaseOrderId: order.id,
         poNumber: order.poNumber,
         status: order.status,
         currencyCode: order.currencyCode,
-        committedMinor: order.totalMinor,
-        settledMinor,
-        remainingMinor: order.totalMinor - settledMinor,
+        committedMinor: order.committedMinor,
+        settledMinor: order.settledMinor,
+        remainingMinor: order.committedMinor - order.settledMinor,
+        sourceSettledMinor,
+        overSettledMinor,
         live,
       }
     })

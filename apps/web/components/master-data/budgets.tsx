@@ -34,6 +34,8 @@ type ReconciliationRow = {
   committedMinor: number
   settledMinor: number
   remainingMinor: number
+  sourceSettledMinor: number
+  overSettledMinor: number
   live: boolean
 }
 
@@ -215,9 +217,11 @@ export function BudgetsPanel() {
 }
 
 /**
- * The derived commitment audit for one budget. The stored totals are
- * maintained incrementally; this shows what the POs and paid invoices say
- * they should be, and any drift between the two.
+ * The derived commitment audit for one budget. Three layers: the stored
+ * budget totals against each PO's ledger columns, those columns against the
+ * order totals and paid invoices behind them, and the per-PO rule that
+ * settlement can never exceed the frozen commitment. Drift is reported,
+ * never repaired here.
  */
 function ReconciliationReport({
   pending,
@@ -295,6 +299,9 @@ function ReconciliationReport({
                   <TableHead scope="col" className="text-right">
                     Remaining
                   </TableHead>
+                  <TableHead scope="col" className="text-right">
+                    Variance
+                  </TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -311,6 +318,21 @@ function ReconciliationReport({
                     <TableCell className="text-right font-mono">
                       {minorToPhp(row.remainingMinor)}
                       {!row.live ? " (released)" : null}
+                    </TableCell>
+                    <TableCell className="text-right font-mono">
+                      {row.overSettledMinor > 0 ? (
+                        <span className="text-destructive">
+                          over {minorToPhp(row.overSettledMinor)}
+                        </span>
+                      ) : row.settledMinor !== row.sourceSettledMinor ? (
+                        <span className="text-destructive">
+                          {minorToPhp(
+                            row.settledMinor - row.sourceSettledMinor
+                          )}
+                        </span>
+                      ) : (
+                        "—"
+                      )}
                     </TableCell>
                   </TableRow>
                 ))}

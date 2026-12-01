@@ -1,6 +1,7 @@
 import { BadRequestException, ConflictException } from '@nestjs/common'
 import { db } from '@workspace/db'
 import { afterAll, describe, expect, it } from 'vitest'
+import { BudgetService } from '../src/budget/budget.service'
 import { ErpService } from '../src/erp/erp.service'
 import { InvoiceService } from '../src/invoice/invoice.service'
 import { PaymentRunService } from '../src/payment-run/payment-run.service'
@@ -32,6 +33,8 @@ const created: Record<string, string[]> = {
   vendor: [],
   receipt: [],
   erpExport: [],
+  requisition: [],
+  budget: [],
 }
 
 const numbers = new DocumentNumberService()
@@ -50,6 +53,10 @@ afterAll(async () => {
   await db.invoice.deleteMany({ where: { id: { in: created.invoice } } })
   await db.receipt.deleteMany({ where: { id: { in: created.receipt } } })
   await db.purchaseOrder.deleteMany({ where: { id: { in: created.po } } })
+  await db.requisition.deleteMany({
+    where: { id: { in: created.requisition } },
+  })
+  await db.budget.deleteMany({ where: { id: { in: created.budget } } })
   await db.vendor.deleteMany({ where: { id: { in: created.vendor } } })
   await db.$disconnect()
 })
@@ -76,6 +83,7 @@ async function makeMatchedInvoice(vendorId: string, tag: string) {
       vendorId,
       status: 'issued',
       totalMinor: 100_000,
+      committedMinor: 100_000,
       issuedBy: maker,
       lines: {
         create: [
@@ -209,6 +217,198 @@ describe('Reconciliation terminal rules (§8.6)', () => {
     )
     expect(outcomes).toHaveLength(2)
     expect((await runs.detail(executed.id)).status).toBe('reconciled')
+  })
+})
+
+describe('Per-PO settlement ledger (§9)', () => {
+  const budgetService = new BudgetService()
+
+  /**
+   * A budget with two live commitments: the 100_000 PO under test and a
+   * 60_000 sibling PO, both frozen on the budget row the way PO issue
+   * writes them.
+   */
+  async function makeLedgerFixture(tag: string) {
+    const vendor = await makeVendorBanked(`ledger-${tag}`)
+    const budget = await db.budget.create({
+      data: {
+        name: `Ledger ${tag} ${suffix}`,
+        costCenter: `LDG-${tag}-${suffix}`,
+        period: '2026-12',
+        currencyCode: 'PHP',
+        limitMinor: 1_000_000_00,
+        committedMinor: 160_000,
+      },
+    })
+    created.budget.push(budget.id)
+    const requisition = await db.requisition.create({
+      data: {
+        requestNumber: `REQ-LDG-${tag}-${suffix}`,
+        requestedBy: maker,
+        status: 'approved',
+        costCenter: budget.costCenter,
+        budgetId: budget.id,
+      },
+    })
+    created.requisition.push(requisition.id)
+    const po = await db.purchaseOrder.create({
+      data: {
+        poNumber: `PO-LDG-${tag}-${suffix}`,
+        requisitionId: requisition.id,
+        vendorId: vendor.id,
+        status: 'issued',
+        totalMinor: 100_000,
+        committedMinor: 100_000,
+        issuedBy: maker,
+        lines: {
+          create: [
+            {
+              lineNo: 1,
+              description: 'goods',
+              quantity: 10,
+              unitPriceMinor: 10_000,
+              lineTotalMinor: 100_000,
+            },
+          ],
+        },
+      },
+    })
+    created.po.push(po.id)
+    const sibling = await db.purchaseOrder.create({
+      data: {
+        poNumber: `PO-LDG-${tag}-SIB-${suffix}`,
+        requisitionId: requisition.id,
+        vendorId: vendor.id,
+        status: 'confirmed',
+        totalMinor: 60_000,
+        committedMinor: 60_000,
+        issuedBy: maker,
+        lines: {
+          create: [
+            {
+              lineNo: 1,
+              description: 'sibling goods',
+              quantity: 1,
+              unitPriceMinor: 60_000,
+              lineTotalMinor: 60_000,
+            },
+          ],
+        },
+      },
+    })
+    created.po.push(sibling.id)
+    return { vendor, budget, po, sibling }
+  }
+
+  async function receiveAndInvoice(
+    f: Awaited<ReturnType<typeof makeLedgerFixture>>,
+    invoiceNumber: string,
+    amountMinor: number,
+    allowPartial = false,
+    // The first invoice books the full goods receipt; later invoices draw on
+    // the value that receipt already delivered (the over-receipt gate blocks
+    // recording the same ordered quantity twice).
+    receive = true,
+  ) {
+    if (receive) {
+      const { receipt } = await receipts.record({
+        poId: f.po.id,
+        lines: [{ lineNo: 1, description: 'goods', quantity: 10 }],
+        recordedBy: maker,
+      })
+      created.receipt.push((receipt as { id: string }).id)
+    }
+    const { invoice } = await invoiceService.register({
+      vendorId: f.vendor.id,
+      number: invoiceNumber,
+      poId: f.po.id,
+      lines: [{ amountMinor, class: 'goods' }],
+      ...(allowPartial ? { allowPartial: true } : {}),
+    })
+    created.invoice.push((invoice as { id: string }).id)
+    return invoice as { id: string; status: string }
+  }
+
+  it('caps the budget release at the PO commitment when a tolerance over-bill settles', async () => {
+    const f = await makeLedgerFixture('cap')
+    // 104_000 against a 100_000 PO: within the ±5% match tolerance, so it
+    // registers as matched and pays for more than the PO ever committed.
+    const invoice = await receiveAndInvoice(f, `INV-LDG-CAP-${suffix}`, 104_000)
+    expect(invoice.status).toBe('matched')
+
+    const run = await makeExecutedRun([invoice.id])
+    const line = (await runs.detail(run.id)).lines[0]
+    if (!line) throw new Error('expected a line')
+    await runs.reconcile(run.id, line.id, 'paid')
+
+    // The PO records the full payment; the budget released only this PO's
+    // own 100_000 — the sibling's 60_000 commitment was not eaten.
+    expect(
+      await db.purchaseOrder.findUniqueOrThrow({ where: { id: f.po.id } }),
+    ).toMatchObject({ committedMinor: 100_000, settledMinor: 104_000 })
+    expect(
+      await db.budget.findUniqueOrThrow({ where: { id: f.budget.id } }),
+    ).toMatchObject({ committedMinor: 60_000, spentMinor: 104_000 })
+
+    // The over-settlement is recorded, not floored away: reconciliation
+    // flags it as drift plus a per-PO issue instead of hiding it.
+    const report = await budgetService.reconciliation(f.budget.id)
+    expect(report.issues).toContain(
+      `${f.po.poNumber} settled exceeds its commitment by 4000`,
+    )
+    expect(report.committedDriftMinor).toBe(4_000)
+    expect(report.spentDriftMinor).toBe(0)
+    expect(report.ok).toBe(false)
+  })
+
+  it('serializes concurrent settlements of one PO and leaves the sibling commitment intact', async () => {
+    const f = await makeLedgerFixture('race')
+    // Two partial invoices fill the PO exactly; each holds a claim on a
+    // different run, so both settlements race for the same PO row.
+    const first = await receiveAndInvoice(
+      f,
+      `INV-LDG-RACE-1-${suffix}`,
+      60_000,
+      true,
+    )
+    const second = await receiveAndInvoice(
+      f,
+      `INV-LDG-RACE-2-${suffix}`,
+      40_000,
+      true,
+      false,
+    )
+    expect(first.status).toBe('matched')
+    expect(second.status).toBe('matched')
+
+    const runA = await makeExecutedRun([first.id])
+    const runB = await makeExecutedRun([second.id])
+    const lineA = (await runs.detail(runA.id)).lines[0]
+    const lineB = (await runs.detail(runB.id)).lines[0]
+    if (!lineA || !lineB) throw new Error('expected lines')
+
+    await Promise.all([
+      runs.reconcile(runA.id, lineA.id, 'paid'),
+      runs.reconcile(runB.id, lineB.id, 'paid'),
+    ])
+
+    expect(
+      await db.purchaseOrder.findUniqueOrThrow({ where: { id: f.po.id } }),
+    ).toMatchObject({ committedMinor: 100_000, settledMinor: 100_000 })
+    expect(
+      await db.budget.findUniqueOrThrow({ where: { id: f.budget.id } }),
+    ).toMatchObject({ committedMinor: 60_000, spentMinor: 100_000 })
+    expect((await runs.detail(runA.id)).status).toBe('reconciled')
+    expect((await runs.detail(runB.id)).status).toBe('reconciled')
+
+    // All three layers agree: counters, PO columns and paid invoices.
+    const report = await budgetService.reconciliation(f.budget.id)
+    expect(report).toMatchObject({
+      committedDriftMinor: 0,
+      spentDriftMinor: 0,
+      ok: true,
+    })
+    expect(report.issues).toEqual([])
   })
 })
 

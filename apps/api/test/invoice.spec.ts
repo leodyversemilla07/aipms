@@ -70,6 +70,7 @@ async function makePo(vendorId: string, totalMinor: number, tag: string) {
       vendorId,
       status: 'issued',
       totalMinor,
+      committedMinor: totalMinor,
       issuedBy: actorId,
     },
   })
@@ -111,6 +112,7 @@ describe('Three-way match + invoice registration', () => {
         vendorId: vendor.id,
         status: 'issued',
         totalMinor: 100_000,
+        committedMinor: 100_000,
         issuedBy: actorId,
         lines: {
           create: [

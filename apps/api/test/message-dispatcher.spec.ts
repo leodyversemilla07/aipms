@@ -117,6 +117,7 @@ describe('staged message crash recovery (PostgreSQL)', () => {
         vendorId: f.vendor.id,
         status: 'confirmed',
         totalMinor: 1000,
+        committedMinor: 1000,
         issuedBy: 'fixture',
       },
     })
@@ -157,6 +158,7 @@ describe('staged message crash recovery (PostgreSQL)', () => {
         vendorId: f.vendor.id,
         status: 'confirmed',
         totalMinor: 1000,
+        committedMinor: 1000,
         issuedBy: 'fixture',
       },
     })

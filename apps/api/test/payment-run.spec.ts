@@ -93,6 +93,7 @@ async function makePo(vendorId: string, totalMinor: number, tag: string) {
       vendorId,
       status: 'issued',
       totalMinor,
+      committedMinor: totalMinor,
       issuedBy: actorA,
       lines: {
         create: [

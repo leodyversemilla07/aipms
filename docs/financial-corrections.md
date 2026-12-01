@@ -12,7 +12,7 @@ PO cancellation is a human approval, not a way to reverse a payment or a goods r
    - Voided runs and genuinely dishonored/rejected lines release their reservations. A paid invoice or paid payment line still blocks cancellation.
 3. Resolve the PO's recorded receipts. Receipt cancellation must reflect a valid correction of the recorded goods/services; it is not a substitute for a return/refund workflow.
 4. Request PO cancellation and obtain a different authorized human checker. Rejecting the cancellation request remains possible without changing the PO.
-5. On approval, the application cancels the PO, demotes stale matched invoices to `exception` with `po_not_live`, releases the unpaid PO's full commitment, and emits domain events in the same transaction.
+5. On approval, the application cancels the PO, demotes stale matched invoices to `exception` with `po_not_live`, releases the PO's unsettled commitment (`committedMinor − settledMinor`), and emits domain events in the same transaction.
 
 **Paid obligations cannot be cancelled or overridden through this path.** They require a separate return/refund accounting workflow, which is not implemented by these endpoints. Do not reset paid statuses or edit payment history to evade the guard.
 
@@ -51,25 +51,53 @@ Payment planning locks invoice IDs in the same order, then validates stored stat
 
 The unit ordering probe uses injected clients; it is not proof of PostgreSQL concurrency semantics. The new PostgreSQL cases have been typechecked but could not be executed locally because an isolated database/Docker daemon was unavailable. Database safeguards were not bypassed.
 
-This change does **not** implement a per-PO commitment/settlement ledger, partial-payment accounting, refunds, or historical-data repair. Tolerance-variance settlement accounting and already inconsistent approved/executed runs still require dedicated hardening/reconciliation. New planning rejects a linked missing or non-live PO even when an old stored invoice match is stale.
+This change does **not** implement partial-payment accounting, refunds, or historical-data repair. Already inconsistent approved/executed runs still require dedicated hardening/reconciliation. New planning rejects a linked missing or non-live PO even when an old stored invoice match is stale.
+
+## Per-PO settlement ledger
+
+Each PO carries its own commitment/settlement columns alongside the
+incrementally maintained budget counters:
+
+- `committedMinor` is frozen when the PO is issued (`totalMinor`) and never
+  changes afterwards; `settledMinor` starts at zero and only settlement writes
+  it.
+- Settlement records the full paid amount on the PO, but releases at most the
+  PO's own remaining commitment (`min(amount, committed − settled)`) from the
+  budget — a tolerance over-bill can never eat a sibling PO's commitment, and
+  the overage is kept as visible variance instead of being floored away.
+- Cancellation releases `committed − settled` raw. A negative result fails the
+  transaction (no floor-at-zero), consistent with the exact-decrement rule.
+- Settlement locks the PO before the invoice (after an unlocked probe), so it
+  shares the documented `PO → invoices → budget` order with the invoice
+  correction guard. If the invoice's `poId` changes between probe and lock,
+  settlement fails closed rather than settling the wrong PO.
+- The schema migration backfills existing rows (`committed = total`,
+  `settled = Σ paid invoices`) but deliberately leaves the stored budget
+  counters alone: pre-existing drift stays visible in `budget.reconciliation`
+  for an operator to repair, per this document's no-silent-repair rule.
 
 ## Budget commitment reconciliation
 
 `budget.reconciliation` (finance only, read-only) answers whether the stored
-budget totals still agree with the records that back them. It derives the
-numbers from the source facts rather than trusting the incrementally
-maintained counters:
+budget totals still agree with the records that back them. It compares three
+layers rather than trusting the incrementally maintained counters:
 
 - The POs that belong to the budget are found through their requisitions.
-- Each PO contributes its total as `committedMinor`, and the paid invoices
-  linked to it contribute their amounts as `settledMinor`; `remainingMinor`
-  is the difference.
-- **Expected committed** is the sum of `remainingMinor` over `issued` and
-  `confirmed` POs only. Cancelled and draft POs carry no commitment.
-- **Expected spent** is the sum of `settledMinor` over all of the budget's POs.
+- **Layer 1 — budget counters vs PO columns.** Expected committed is the sum
+  of `committed − settled` over `issued` and `confirmed` POs only (cancelled
+  and draft POs carry no commitment); expected spent is the sum of the POs'
+  `settledMinor`. Drift against the stored `Budget.committedMinor` /
+  `spentMinor` is reported signed.
+- **Layer 2 — PO columns vs source records.** Each PO's `committedMinor` must
+  equal its `totalMinor`, and its `settledMinor` must equal the total of its
+  linked paid invoices. Any mismatch is a per-PO issue naming both numbers.
+- **Layer 3 — over-settlement.** A PO whose `settledMinor` exceeds its frozen
+  `committedMinor` is flagged with the overage; settlement never floors this
+  away, so tolerance over-bills stay visible here.
 - The report returns both expected totals, the stored totals, their signed
-  differences, a per-PO breakdown, and any currency mismatch. `ok` is true
-  only when both differences are zero and there are no issues.
+  differences, a per-PO breakdown (including source-settled and over-settled
+  amounts), and any currency mismatch. `ok` is true only when both
+  differences are zero and there are no issues.
 
 A negative committed drift means the stored balance is lower than the live
 commitments — the shape that a floor-at-zero settlement would hide. The

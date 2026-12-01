@@ -85,6 +85,7 @@ async function makeMatchedInvoice(vendorId: string, tag: string) {
       vendorId,
       status: 'issued',
       totalMinor: 100_000,
+      committedMinor: 100_000,
       issuedBy: actor,
       lines: {
         create: [

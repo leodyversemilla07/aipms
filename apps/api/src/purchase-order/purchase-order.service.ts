@@ -377,6 +377,9 @@ export class PurchaseOrderService {
           status: 'issued',
           currencyCode,
           totalMinor,
+          // The commitment is frozen at issue; settlement and cancellation
+          // release against this per-PO figure, never against the total.
+          committedMinor: totalMinor,
           terms: input.terms as Prisma.InputJsonValue | undefined,
           issuedBy: actorId,
           issuedAt: new Date(),

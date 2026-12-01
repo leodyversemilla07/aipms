@@ -69,6 +69,7 @@ describe('BudgetService', () => {
         vendorId: vendor.id,
         status: 'issued',
         totalMinor: 200_000_00,
+        committedMinor: 200_000_00,
         issuedBy: 'reconciler',
       },
     })
@@ -83,6 +84,13 @@ describe('BudgetService', () => {
       },
     })
     invoiceIds.push(paid.id)
+    // Settlement writes the invoice, the PO's settled column and the budget
+    // counters in one transaction; this fixture inserts the paid invoice
+    // directly, so it must write the settled column to stay consistent.
+    await db.purchaseOrder.update({
+      where: { id: po.id },
+      data: { settledMinor: 120_000_00 },
+    })
     await db.budget.update({
       where: { id: b.id },
       data: { committedMinor: 80_000_00, spentMinor: 120_000_00 },
@@ -137,6 +145,7 @@ describe('BudgetService', () => {
         vendorId: vendor.id,
         status: 'confirmed',
         totalMinor: 100_000_00,
+        committedMinor: 100_000_00,
         issuedBy: 'reconciler',
       },
     })
